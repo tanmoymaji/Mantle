@@ -1,3 +1,4 @@
+use super::super::STAGING_DIR_NAME;
 use crate::fuse::MantleFS;
 use fuser::{FileType, ReplyDirectory, Request};
 
@@ -56,6 +57,9 @@ pub fn readdir(fs: &mut MantleFS, _req: &Request, ino: u64, _fh: u64, offset: i6
                 }
 
                 if let Some(child_meta) = layer.get_metadata(child_ino) {
+                    if child_meta.name == STAGING_DIR_NAME {
+                        continue;
+                    }
                     if reply.add(child_ino, entry_offset, child_meta.kind, &child_meta.name) {
                         reply.ok();
                         return;
@@ -91,6 +95,9 @@ pub fn readdir(fs: &mut MantleFS, _req: &Request, ino: u64, _fh: u64, offset: i6
         if let Some(children) = layer_f.children.get(&ino) {
             for (&child_offset, &child_ino) in children.range(offset..) {
                 if let Some(child_meta) = layer_f.inodes.get(&child_ino) {
+                    if child_meta.name == STAGING_DIR_NAME {
+                        continue;
+                    }
                     // Pass child_offset + 1 so the OS knows to start AFTER this element next time
                     if reply.add(
                         child_ino,

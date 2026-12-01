@@ -44,7 +44,8 @@ async fn main() -> anyhow::Result<()> {
         layers::MantleOverlay::new().context("failed to initialize Mantle overlay")?,
     );
 
-    let fs = fuse::MantleFS::new(layer_m.clone(), overlay.clone());
+    let global_lock = std::sync::Arc::new(parking_lot::RwLock::new(()));
+    let fs = fuse::MantleFS::new(layer_m.clone(), overlay.clone(), global_lock.clone());
 
     let _session = fuser::spawn_mount2(fs, &cli.mountpoint, &options)?;
 

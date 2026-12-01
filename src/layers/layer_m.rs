@@ -83,11 +83,26 @@ impl LayerM {
         Ok(layer)
     }
 
+    /// Re-scans the backend directory from disk and atomically replaces the catalog
+    /// on success, leaving the existing catalog intact if scanning fails.
+    pub fn rescan(&mut self) -> anyhow::Result<()> {
+        let fresh = Self::new(&self.backend_root)?;
+        self.inodes = fresh.inodes;
+        self.children = fresh.children;
+        self.name_index = fresh.name_index;
+        self.next_ino
+            .store(fresh.next_ino.load(Ordering::SeqCst), Ordering::SeqCst);
+        Ok(())
+    }
+
     fn allocate_ino(&self) -> Inode {
         self.next_ino.fetch_add(1, Ordering::SeqCst)
     }
 
     fn scan_backend(&mut self) -> anyhow::Result<()> {
+        // Verify backend_root exists and is readable before scanning; jwalk swallows root errors.
+        std::fs::read_dir(&self.backend_root)?;
+
         info!(
             "Layer M: Starting parallel backend scan of {:?}",
             self.backend_root
@@ -289,5 +304,61 @@ impl LayerM {
                 success_count
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::UNIX_EPOCH;
+
+    fn temp_backend_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mantle_layerm_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_rescan_reflects_backend_changes() {
+        let dir = temp_backend_dir("rescan");
+        fs::write(dir.join("a.txt"), b"hello").unwrap();
+
+        let mut layer = LayerM::new(&dir).unwrap();
+        assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("a.txt")).is_some());
+        assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("b.txt")).is_none());
+
+        fs::remove_file(dir.join("a.txt")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("b.txt"), b"world").unwrap();
+
+        layer.rescan().unwrap();
+        assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("a.txt")).is_none());
+        let sub_ino = layer.lookup_ino(ROOT_INODE, OsStr::new("sub")).unwrap();
+        assert!(layer.lookup_ino(sub_ino, OsStr::new("b.txt")).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rescan_preserves_catalog_on_error() {
+        let dir = temp_backend_dir("rescan_err");
+        fs::write(dir.join("keep.txt"), b"data").unwrap();
+
+        let mut layer = LayerM::new(&dir).unwrap();
+        assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("keep.txt")).is_some());
+
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(layer.rescan().is_err());
+        assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("keep.txt")).is_some());
     }
 }

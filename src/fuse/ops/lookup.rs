@@ -2,9 +2,13 @@ use crate::fuse::MantleFS;
 use fuser::{ReplyEntry, Request};
 use libc::ENOENT;
 use std::ffi::OsStr;
-use super::super::{TTL, create_file_attr};
+use super::super::{STAGING_DIR_NAME, TTL, create_file_attr};
 
 pub fn lookup(fs: &mut MantleFS, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    if name == OsStr::new(STAGING_DIR_NAME) {
+        reply.error(ENOENT);
+        return;
+    }
     // Priority 1: Newly created or modified files in the overlay (Layer F)
     // must take precedence over backend files.
     {

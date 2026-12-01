@@ -39,14 +39,25 @@ pub(crate) fn create_file_attr(
     }
 }
 
+pub const STAGING_DIR_NAME: &str = ".mantle_staging";
+
 pub struct MantleFS {
     pub(crate) layer_m: Arc<RwLock<LayerM>>,
     pub(crate) overlay: Arc<MantleOverlay>,
+    pub(crate) global_lock: Arc<RwLock<()>>,
 }
 
 impl MantleFS {
-    pub fn new(layer_m: Arc<RwLock<LayerM>>, overlay: Arc<MantleOverlay>) -> Self {
-        MantleFS { layer_m, overlay }
+    pub fn new(
+        layer_m: Arc<RwLock<LayerM>>,
+        overlay: Arc<MantleOverlay>,
+        global_lock: Arc<RwLock<()>>,
+    ) -> Self {
+        MantleFS {
+            layer_m,
+            overlay,
+            global_lock,
+        }
     }
 
     pub(crate) fn ensure_stat_fetched(&self, ino: u64) {
@@ -178,14 +189,20 @@ impl MantleFS {
 
 impl Filesystem for MantleFS {
     fn lookup(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::lookup::lookup(self, req, parent, name, reply);
     }
 
     fn getattr(&mut self, req: &Request, ino: u64, reply: ReplyAttr) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::getattr::getattr(self, req, ino, reply);
     }
 
     fn readdir(&mut self, req: &Request, ino: u64, fh: u64, offset: i64, reply: ReplyDirectory) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::readdir::readdir(self, req, ino, fh, offset, reply);
     }
 
@@ -198,6 +215,8 @@ impl Filesystem for MantleFS {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::mkdir::mkdir(self, req, parent, name, mode, umask, reply);
     }
 
@@ -211,14 +230,20 @@ impl Filesystem for MantleFS {
         flags: i32,
         reply: fuser::ReplyCreate,
     ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::create::create(self, req, parent, name, mode, umask, flags, reply);
     }
 
     fn unlink(&mut self, req: &Request, parent: u64, name: &OsStr, reply: fuser::ReplyEmpty) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::unlink::unlink(self, req, parent, name, reply);
     }
 
     fn rmdir(&mut self, req: &Request, parent: u64, name: &OsStr, reply: fuser::ReplyEmpty) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::rmdir::rmdir(self, req, parent, name, reply);
     }
 
@@ -233,6 +258,8 @@ impl Filesystem for MantleFS {
         lock_owner: Option<u64>,
         reply: fuser::ReplyData,
     ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::read::read(self, req, ino, fh, offset, size, flags, lock_owner, reply);
     }
 
@@ -248,6 +275,8 @@ impl Filesystem for MantleFS {
         lock_owner: Option<u64>,
         reply: fuser::ReplyWrite,
     ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::write::write(
             self,
             req,
@@ -280,6 +309,8 @@ impl Filesystem for MantleFS {
         flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::setattr::setattr(
             self, req, ino, mode, uid, gid, size, atime, mtime, ctime, fh, crtime, chgtime,
             bkuptime, flags, reply,
@@ -296,6 +327,8 @@ impl Filesystem for MantleFS {
         flags: u32,
         reply: fuser::ReplyEmpty,
     ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
         ops::rename::rename(self, req, parent, name, newparent, newname, flags, reply);
     }
 }

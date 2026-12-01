@@ -29,9 +29,17 @@ pub fn write(
     let now = SystemTime::now();
 
     // 1. Write the data block to Layer C
-    let cache_id = {
+    let write_res = {
         let mut layer_c = fs.overlay.layer_c.write();
-        layer_c.write_block(data.to_vec())
+        layer_c.write_block(data)
+    };
+    let cache_id = match write_res {
+        Ok(id) => id,
+        Err(e) => {
+            log::error!("write: failed to write block to LayerC: {}", e);
+            reply.error(libc::EIO);
+            return;
+        }
     };
 
     let new_extent = Extent::LayerC {

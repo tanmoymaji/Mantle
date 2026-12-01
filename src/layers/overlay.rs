@@ -17,16 +17,18 @@ pub struct MantleOverlay {
 }
 
 impl MantleOverlay {
-    pub fn new() -> Self {
+    /// Initializes all overlay layers, including creating the `LayerC` NVMe staging file.
+    /// Returns an `io::Error` if the staging directory or file cannot be created.
+    pub fn new() -> std::io::Result<Self> {
         // Start newly created inodes at 1 Billion to avoid colliding with backend inodes.
         let start_new_ino = 1_000_000_000;
-        Self {
+        Ok(Self {
             layer_a: RwLock::new(LayerA::new()),
             layer_t: RwLock::new(LayerT::new()),
-            layer_c: RwLock::new(LayerC::new()),
+            layer_c: RwLock::new(LayerC::new()?),
             layer_f: RwLock::new(LayerF::new(start_new_ino)),
             layer_d: RwLock::new(LayerD::new()),
             layer_s: RwLock::new(LayerS::new()),
-        }
+        })
     }
 }

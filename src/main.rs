@@ -1,5 +1,6 @@
 mod fuse;
 pub mod layers;
+use anyhow::Context;
 use clap::Parser;
 use fuser::MountOption;
 use log::info;
@@ -39,7 +40,9 @@ async fn main() -> anyhow::Result<()> {
     let layer_m = std::sync::Arc::new(parking_lot::RwLock::new(layers::LayerM::new(&cli.source)?));
     layers::LayerM::start_background_fetch(layer_m.clone());
 
-    let overlay = std::sync::Arc::new(layers::MantleOverlay::new());
+    let overlay = std::sync::Arc::new(
+        layers::MantleOverlay::new().context("failed to initialize Mantle overlay")?,
+    );
 
     let fs = fuse::MantleFS::new(layer_m.clone(), overlay.clone());
 

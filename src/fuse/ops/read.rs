@@ -67,7 +67,8 @@ pub fn read(
     let apply_extents = |buffer: &mut [u8],
                          extents: &[Extent],
                          layer_c: &crate::layers::LayerC,
-                         layer_m: &crate::layers::LayerM| {
+                         layer_m: &crate::layers::LayerM|
+     -> std::io::Result<()> {
         for ext in extents {
             let ext_start = ext.file_offset();
             let ext_end = ext_start.saturating_add(ext.length());
@@ -108,49 +109,59 @@ pub fn read(
                     ..
                 } => {
                     let read_pos = c_offset + ext_internal_offset;
-                    if let Some(data) = layer_c.read_block(*cache_id, read_pos, overlap_len) {
+                    if let Some(data) = layer_c.read_block(*cache_id, read_pos, overlap_len)? {
                         buffer[buf_offset..buf_offset + overlap_len].copy_from_slice(&data);
                     }
                 }
             }
         }
+        Ok(())
     };
 
-    let layer_c = fs.overlay.layer_c.read();
-    let layer_m = fs.layer_m.read();
+    let read_res: std::io::Result<()> = (|| {
+        let layer_c = fs.overlay.layer_c.read();
+        let layer_m = fs.layer_m.read();
 
-    if is_layer_f {
-        // 1. Base Layer (Dependencies)
-        {
-            let layer_d = fs.overlay.layer_d.read();
-            if let Some(deps) = layer_d.dependencies.get(&ino) {
-                apply_extents(&mut buffer, &deps.extents, &layer_c, &layer_m);
+        if is_layer_f {
+            // 1. Base Layer (Dependencies)
+            {
+                let layer_d = fs.overlay.layer_d.read();
+                if let Some(deps) = layer_d.dependencies.get(&ino) {
+                    apply_extents(&mut buffer, &deps.extents, &layer_c, &layer_m)?;
+                }
             }
-        }
-        // 2. Cache Layer (File Extents)
-        {
-            let layer_f = fs.overlay.layer_f.read();
-            if let Some(exts) = layer_f.file_extents.get(&ino) {
-                apply_extents(&mut buffer, &exts.extents, &layer_c, &layer_m);
+            // 2. Cache Layer (File Extents)
+            {
+                let layer_f = fs.overlay.layer_f.read();
+                if let Some(exts) = layer_f.file_extents.get(&ino) {
+                    apply_extents(&mut buffer, &exts.extents, &layer_c, &layer_m)?;
+                }
             }
-        }
-    } else {
-        // Backend file
-        // 1. Base Layer (Read directly from Backend file)
-        let path = layer_m.get_full_path(ino);
-        if let Ok(file) = File::open(&path) {
-            let _ = file.read_exact_at(&mut buffer, offset);
-            // Implicitly handles sparse files: reading less bytes or failing to read leaves the
-            // unread portions of the buffer initialized with zeroes.
-        }
+        } else {
+            // Backend file
+            // 1. Base Layer (Read directly from Backend file)
+            let path = layer_m.get_full_path(ino);
+            if let Ok(file) = File::open(&path) {
+                let _ = file.read_exact_at(&mut buffer, offset);
+                // Implicitly handles sparse files: reading less bytes or failing to read leaves the
+                // unread portions of the buffer initialized with zeroes.
+            }
 
-        // 2. Cache Layer (Modified Extents)
-        {
-            let layer_d = fs.overlay.layer_d.read();
-            if let Some(exts) = layer_d.modified_extents.get(&ino) {
-                apply_extents(&mut buffer, &exts.extents, &layer_c, &layer_m);
+            // 2. Cache Layer (Modified Extents)
+            {
+                let layer_d = fs.overlay.layer_d.read();
+                if let Some(exts) = layer_d.modified_extents.get(&ino) {
+                    apply_extents(&mut buffer, &exts.extents, &layer_c, &layer_m)?;
+                }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(e) = read_res {
+        log::error!("read: failed to read LayerC block for ino {}: {}", ino, e);
+        reply.error(libc::EIO);
+        return;
     }
 
     reply.data(&buffer);

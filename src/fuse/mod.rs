@@ -128,6 +128,132 @@ impl MantleFS {
             .unwrap_or(ino)
     }
 
+    pub(crate) fn apply_ref_actions(&self, actions: Vec<crate::layers::extent::RefAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        use crate::layers::extent::RefAction;
+        let mut layer_c = self.overlay.layer_c.write();
+        for action in actions {
+            match action {
+                RefAction::Increment(id) => layer_c.increment_ref(id),
+                RefAction::Decrement(id) => layer_c.decrement_ref(id),
+            }
+        }
+    }
+
+    pub(crate) fn entry_exists(&self, parent: u64, name: &OsStr) -> bool {
+        {
+            let layer_f = self.overlay.layer_f.read();
+            if layer_f
+                .name_index
+                .get(&parent)
+                .is_some_and(|m| m.contains_key(name))
+            {
+                return true;
+            }
+        }
+        let parent_for_layer_m = self.resolve_backend_parent(parent);
+        let ino_opt = self.layer_m.read().lookup_ino(parent_for_layer_m, name);
+        if let Some(ino) = ino_opt {
+            return !self.overlay.layer_t.read().is_tombstoned(ino)
+                && !self.overlay.layer_a.read().is_deleted(ino);
+        }
+        false
+    }
+
+    pub(crate) fn is_dir_empty(&self, ino: u64) -> bool {
+        let is_layer_f = {
+            let layer_f = self.overlay.layer_f.read();
+            if layer_f
+                .children
+                .get(&ino)
+                .is_some_and(|children| !children.is_empty())
+            {
+                return false;
+            }
+            layer_f.inodes.contains_key(&ino)
+        };
+
+        let backend_dir_ino = if is_layer_f {
+            self.overlay
+                .layer_d
+                .read()
+                .directory_redirects
+                .get(&ino)
+                .copied()
+        } else {
+            Some(ino)
+        };
+
+        if let Some(b_ino) = backend_dir_ino {
+            let layer_m = self.layer_m.read();
+            if let Some(children) = layer_m.children.get(&b_ino) {
+                let layer_a = self.overlay.layer_a.read();
+                let layer_t = self.overlay.layer_t.read();
+                for &child_ino in children {
+                    if !layer_a.is_deleted(child_ino) && !layer_t.is_tombstoned(child_ino) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_descendant(&self, ancestor_ino: u64, mut node_ino: u64) -> bool {
+        let mut visited = rustc_hash::FxHashSet::default();
+        let layer_f = self.overlay.layer_f.read();
+        let layer_m = self.layer_m.read();
+        while node_ino != crate::layers::layer_m::ROOT_INODE {
+            if node_ino == ancestor_ino {
+                return true;
+            }
+            if !visited.insert(node_ino) {
+                break;
+            }
+            if let Some(meta) = layer_f.inodes.get(&node_ino) {
+                node_ino = meta.parent;
+            } else if let Some(meta) = layer_m.get_metadata(node_ino) {
+                node_ino = meta.parent;
+            } else {
+                break;
+            }
+        }
+        node_ino == ancestor_ino
+    }
+
+    pub(crate) fn cleanup_removed_layer_f_ino(&self, ino: u64) -> Option<u64> {
+        let mut actions = Vec::new();
+        {
+            let mut layer_f = self.overlay.layer_f.write();
+            if let Some(mut exts) = layer_f.file_extents.remove(&ino) {
+                actions.extend(exts.truncate_past(0));
+            }
+        }
+        let redirect_old = {
+            let mut layer_d = self.overlay.layer_d.write();
+            layer_d.dependencies.remove(&ino);
+            layer_d.directory_redirects.remove(&ino)
+        };
+        self.overlay.layer_s.write().overrides.remove(&ino);
+        self.apply_ref_actions(actions);
+        redirect_old
+    }
+
+    pub(crate) fn cleanup_deleted_backend_ino(&self, ino: u64) {
+        let actions = {
+            let mut layer_d = self.overlay.layer_d.write();
+            layer_d
+                .modified_extents
+                .remove(&ino)
+                .map(|mut exts| exts.truncate_past(0))
+                .unwrap_or_default()
+        };
+        self.overlay.layer_s.write().overrides.remove(&ino);
+        self.apply_ref_actions(actions);
+    }
+
     pub(crate) fn get_merged_backend_attr(&self, ino: u64) -> Option<fuser::FileAttr> {
         let meta = {
             let layer_m = self.layer_m.read();
@@ -330,5 +456,133 @@ impl Filesystem for MantleFS {
         let lock = self.global_lock.clone();
         let _guard = lock.read();
         ops::rename::rename(self, req, parent, name, newparent, newname, flags, reply);
+    }
+
+    fn copy_file_range(
+        &mut self,
+        req: &Request,
+        ino_in: u64,
+        fh_in: u64,
+        offset_in: i64,
+        ino_out: u64,
+        fh_out: u64,
+        offset_out: i64,
+        len: u64,
+        flags: u32,
+        reply: fuser::ReplyWrite,
+    ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
+        ops::copy_file_range::copy_file_range(
+            self, req, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags, reply,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::extent::{Extent, ExtentList};
+    use crate::layers::layer_f::NewInodeMeta;
+    use crate::layers::layer_m::ROOT_INODE;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mantle_fs_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_is_dir_empty_checks_redirected_backend_children() {
+        let dir = temp_dir("dir_empty");
+        fs::create_dir_all(dir.join("old_dir")).unwrap();
+        fs::write(dir.join("old_dir").join("child.txt"), b"data").unwrap();
+
+        let layer_m = Arc::new(RwLock::new(LayerM::new(&dir).unwrap()));
+        let overlay = Arc::new(MantleOverlay::new().unwrap());
+        let fs = MantleFS::new(layer_m.clone(), overlay.clone(), Arc::new(RwLock::new(())));
+
+        let (dir_ino, child_ino) = {
+            let lm = layer_m.read();
+            let d = lm.lookup_ino(ROOT_INODE, OsStr::new("old_dir")).unwrap();
+            (d, lm.lookup_ino(d, OsStr::new("child.txt")).unwrap())
+        };
+
+        let now = SystemTime::now();
+        overlay.layer_t.write().tombstone(dir_ino);
+        overlay.layer_f.write().inodes.insert(
+            dir_ino,
+            NewInodeMeta {
+                name: "moved_dir".into(),
+                parent: ROOT_INODE,
+                kind: FileType::Directory,
+                size: 4096,
+                mtime: now,
+                ctime: now,
+                atime: now,
+                mode: 0o755,
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        overlay.layer_f.write().add_child(ROOT_INODE, dir_ino, "moved_dir".into());
+        overlay.layer_d.write().add_redirect(dir_ino, dir_ino);
+
+        assert!(!fs.is_dir_empty(dir_ino));
+        overlay.layer_a.write().mark_deleted(child_ino);
+        assert!(fs.is_dir_empty(dir_ino));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_descendant_and_cleanup_helpers() {
+        let dir = temp_dir("cleanup");
+        fs::create_dir_all(dir.join("p").join("c")).unwrap();
+        fs::write(dir.join("f.txt"), b"abc").unwrap();
+
+        let layer_m = Arc::new(RwLock::new(LayerM::new(&dir).unwrap()));
+        let overlay = Arc::new(MantleOverlay::new().unwrap());
+        let fs = MantleFS::new(layer_m.clone(), overlay.clone(), Arc::new(RwLock::new(())));
+
+        let (p_ino, c_ino, f_ino) = {
+            let lm = layer_m.read();
+            let p = lm.lookup_ino(ROOT_INODE, OsStr::new("p")).unwrap();
+            let c = lm.lookup_ino(p, OsStr::new("c")).unwrap();
+            let f = lm.lookup_ino(ROOT_INODE, OsStr::new("f.txt")).unwrap();
+            (p, c, f)
+        };
+        assert!(fs.is_descendant(p_ino, c_ino));
+        assert!(!fs.is_descendant(c_ino, p_ino));
+
+        // Cleanup backend modified extents & LayerC refcounts
+        let cid = overlay.layer_c.write().write_block(b"patch").unwrap();
+        overlay.layer_d.write().modified_extents.insert(
+            f_ino,
+            ExtentList {
+                extents: vec![Extent::LayerC {
+                    file_offset: 0,
+                    cache_id: cid,
+                    offset: 0,
+                    length: 5,
+                }],
+            },
+        );
+        fs.cleanup_deleted_backend_ino(f_ino);
+        assert!(!overlay.layer_d.read().modified_extents.contains_key(&f_ino));
+        assert!(!overlay.layer_c.read().blocks.contains_key(&cid));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -72,7 +72,9 @@ pub fn write(
     }
 
     if !updated {
-        // Must be a backend file (Layer M)
+        // Must be a backend file (Layer M): ensure its size is loaded before computing EOF.
+        fs.ensure_stat_fetched(ino);
+
         {
             let mut layer_d = fs.overlay.layer_d.write();
             let extents = layer_d.modified_extents.entry(ino).or_default();
@@ -102,16 +104,7 @@ pub fn write(
     }
 
     // 3. Apply Ref Actions to LayerC
-    if !ref_actions.is_empty() {
-        use crate::layers::extent::RefAction;
-        let mut layer_c = fs.overlay.layer_c.write();
-        for action in ref_actions {
-            match action {
-                RefAction::Increment(id) => layer_c.increment_ref(id),
-                RefAction::Decrement(id) => layer_c.decrement_ref(id),
-            }
-        }
-    }
+    fs.apply_ref_actions(ref_actions);
 
     reply.written(length as u32);
 }

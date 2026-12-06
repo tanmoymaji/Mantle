@@ -1,8 +1,8 @@
+use super::super::{STAGING_DIR_NAME, TTL, create_file_attr};
 use crate::fuse::MantleFS;
 use fuser::{FileType, ReplyCreate, Request};
 use std::ffi::OsStr;
 use std::time::SystemTime;
-use super::super::{TTL, create_file_attr};
 
 pub fn create(
     fs: &mut MantleFS,
@@ -14,6 +14,14 @@ pub fn create(
     _flags: i32,
     reply: ReplyCreate,
 ) {
+    if name == OsStr::new(STAGING_DIR_NAME) {
+        reply.error(libc::EACCES);
+        return;
+    }
+    if fs.entry_exists(parent, name) {
+        reply.error(libc::EEXIST);
+        return;
+    }
     let mut layer_f = fs.overlay.layer_f.write();
     let ino = layer_f.allocate_inode();
 

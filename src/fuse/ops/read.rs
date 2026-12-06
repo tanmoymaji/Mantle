@@ -139,12 +139,24 @@ pub fn read(
             }
         } else {
             // Backend file
-            // 1. Base Layer (Read directly from Backend file)
-            let path = layer_m.get_full_path(ino);
-            if let Ok(file) = File::open(&path) {
-                let _ = file.read_exact_at(&mut buffer, offset);
-                // Implicitly handles sparse files: reading less bytes or failing to read leaves the
-                // unread portions of the buffer initialized with zeroes.
+            // 1. Base Layer (Read directly from Backend file, clamped by any shrink truncation)
+            let min_valid_size = fs
+                .overlay
+                .layer_s
+                .read()
+                .overrides
+                .get(&ino)
+                .and_then(|s| s.min_valid_size);
+            let backend_read_len = min_valid_size.map_or(read_size, |limit| {
+                limit.saturating_sub(offset).min(read_size as u64) as usize
+            });
+            if backend_read_len > 0 {
+                let path = layer_m.get_full_path(ino);
+                if let Ok(file) = File::open(&path) {
+                    let _ = file.read_exact_at(&mut buffer[..backend_read_len], offset);
+                    // Implicitly handles sparse files: reading fewer bytes leaves trailing
+                    // bytes initialized with zeroes.
+                }
             }
 
             // 2. Cache Layer (Modified Extents)

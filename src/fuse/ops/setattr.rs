@@ -79,29 +79,25 @@ pub fn setattr(
 
     let mut ref_actions = Vec::new();
     if let Some(new_size) = size {
-        let mut layer_f = fs.overlay.layer_f.write();
-        if layer_f.inodes.contains_key(&ino) {
-            if let Some(extents) = layer_f.file_extents.get_mut(&ino) {
-                ref_actions = extents.truncate_past(new_size);
+        let in_layer_f = {
+            let mut layer_f = fs.overlay.layer_f.write();
+            if layer_f.inodes.contains_key(&ino) {
+                if let Some(extents) = layer_f.file_extents.get_mut(&ino) {
+                    ref_actions.extend(extents.truncate_past(new_size));
+                }
+                true
+            } else {
+                false
             }
-        } else {
-            drop(layer_f);
-            if let Some(extents) = fs.overlay.layer_d.write().modified_extents.get_mut(&ino) {
-                ref_actions = extents.truncate_past(new_size);
+        };
+        if in_layer_f {
+            if let Some(deps) = fs.overlay.layer_d.write().dependencies.get_mut(&ino) {
+                ref_actions.extend(deps.truncate_past(new_size));
             }
         }
     }
 
-    if !ref_actions.is_empty() {
-        use crate::layers::extent::RefAction;
-        let mut layer_c = fs.overlay.layer_c.write();
-        for action in ref_actions.drain(..) {
-            match action {
-                RefAction::Increment(id) => layer_c.increment_ref(id),
-                RefAction::Decrement(id) => layer_c.decrement_ref(id),
-            }
-        }
-    }
+    fs.apply_ref_actions(ref_actions);
 
     if let Some(a) = attr {
         reply.attr(&TTL, &a);
@@ -117,16 +113,14 @@ pub fn setattr(
     fs.ensure_stat_fetched(ino);
 
     // Priority 2: If the inode is in Layer M (backend), record the changes in Layer S (Overrides).
-    let layer = fs.layer_m.read();
-    if layer.get_metadata(ino).is_some() {
-        drop(layer);
-
+    let backend_size = fs.layer_m.read().get_metadata(ino).map(|m| m.size);
+    if let Some(orig_size) = backend_size {
         {
             let mut layer_s = fs.overlay.layer_s.write();
             let entry = layer_s
                 .overrides
                 .entry(ino)
-                .or_insert_with(|| crate::layers::layer_s::StatOverride::default());
+                .or_insert_with(crate::layers::layer_s::StatOverride::default);
 
             if let Some(t) = atime {
                 entry.atime = Some(match t {
@@ -144,6 +138,10 @@ pub fn setattr(
                 entry.ctime = Some(c);
             }
             if let Some(s) = size {
+                let prev_valid = entry.min_valid_size.unwrap_or(orig_size);
+                if s < prev_valid {
+                    entry.min_valid_size = Some(s);
+                }
                 entry.size = Some(s);
                 let sys_now = SystemTime::now();
                 if mtime.is_none() {
@@ -164,24 +162,17 @@ pub fn setattr(
             }
         } // Drop layer_s lock
 
-        if size == Some(0) {
-            // Truncating a backend file directly via Layer S.
-            // We must clear its modified extents in Layer D.
-            if let Some(mut extents) = fs.overlay.layer_d.write().modified_extents.remove(&ino) {
-                ref_actions.extend(extents.truncate_past(0));
-            }
-        }
-
-        if !ref_actions.is_empty() {
-            use crate::layers::extent::RefAction;
-            let mut layer_c = fs.overlay.layer_c.write();
-            for action in ref_actions {
-                match action {
-                    RefAction::Increment(id) => layer_c.increment_ref(id),
-                    RefAction::Decrement(id) => layer_c.decrement_ref(id),
+        let mut backend_ref_actions = Vec::new();
+        if let Some(new_size) = size {
+            let mut layer_d = fs.overlay.layer_d.write();
+            if let Some(extents) = layer_d.modified_extents.get_mut(&ino) {
+                backend_ref_actions = extents.truncate_past(new_size);
+                if extents.extents.is_empty() {
+                    layer_d.modified_extents.remove(&ino);
                 }
             }
         }
+        fs.apply_ref_actions(backend_ref_actions);
 
         if let Some(attr) = fs.get_merged_backend_attr(ino) {
             reply.attr(&TTL, &attr);

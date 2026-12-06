@@ -1,6 +1,7 @@
+use super::super::STAGING_DIR_NAME;
 use crate::fuse::MantleFS;
 use fuser::{FileType, ReplyEmpty, Request};
-use libc::{EEXIST, EINVAL, ENOENT};
+use libc::{EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY};
 use std::ffi::OsStr;
 use std::time::SystemTime;
 
@@ -19,15 +20,23 @@ pub fn rename(
         reply.error(EINVAL);
         return;
     }
+    if newname == OsStr::new(STAGING_DIR_NAME) {
+        reply.error(EACCES);
+        return;
+    }
 
     let mut source_ino = None;
     let mut is_layer_f = false;
+    let mut src_kind = FileType::RegularFile;
 
     {
         let layer_f = fs.overlay.layer_f.read();
         if let Some(&child_ino) = layer_f.name_index.get(&parent).and_then(|m| m.get(name)) {
-            source_ino = Some(child_ino);
-            is_layer_f = true;
+            if let Some(meta) = layer_f.inodes.get(&child_ino) {
+                source_ino = Some(child_ino);
+                is_layer_f = true;
+                src_kind = meta.kind;
+            }
         }
     }
 
@@ -39,7 +48,10 @@ pub fn rename(
             if !fs.overlay.layer_t.read().is_tombstoned(ino)
                 && !fs.overlay.layer_a.read().is_deleted(ino)
             {
-                source_ino = Some(ino);
+                if let Some(meta) = layer_m.get_metadata(ino) {
+                    source_ino = Some(ino);
+                    src_kind = meta.kind;
+                }
             }
         }
     }
@@ -49,10 +61,15 @@ pub fn rename(
         return;
     };
 
-    // Handle Overwrite (Unlink target if exists)
-    let mut dest_exists = false;
+    if src_kind == FileType::Directory && fs.is_descendant(ino, newparent) {
+        reply.error(EINVAL);
+        return;
+    }
+
+    // Check target existence & validate before modifying anything
     let mut dest_ino = None;
     let mut dest_is_layer_f = false;
+    let mut dest_kind = FileType::RegularFile;
 
     {
         let layer_f = fs.overlay.layer_f.read();
@@ -61,13 +78,15 @@ pub fn rename(
             .get(&newparent)
             .and_then(|m| m.get(newname))
         {
-            dest_ino = Some(child_ino);
-            dest_is_layer_f = true;
-            dest_exists = true;
+            if let Some(meta) = layer_f.inodes.get(&child_ino) {
+                dest_ino = Some(child_ino);
+                dest_is_layer_f = true;
+                dest_kind = meta.kind;
+            }
         }
     }
 
-    if !dest_exists {
+    if dest_ino.is_none() {
         let newparent_for_layer_m = fs.resolve_backend_parent(newparent);
 
         let layer_m = fs.layer_m.read();
@@ -75,7 +94,10 @@ pub fn rename(
             if !fs.overlay.layer_t.read().is_tombstoned(d_ino)
                 && !fs.overlay.layer_a.read().is_deleted(d_ino)
             {
-                dest_ino = Some(d_ino);
+                if let Some(meta) = layer_m.get_metadata(d_ino) {
+                    dest_ino = Some(d_ino);
+                    dest_kind = meta.kind;
+                }
             }
         }
     }
@@ -86,45 +108,57 @@ pub fn rename(
             reply.error(EEXIST);
             return;
         }
-
         if d_ino == ino {
             reply.ok();
             return;
         }
+        if src_kind == FileType::Directory && dest_kind != FileType::Directory {
+            reply.error(ENOTDIR);
+            return;
+        }
+        if src_kind != FileType::Directory && dest_kind == FileType::Directory {
+            reply.error(EISDIR);
+            return;
+        }
+        if dest_kind == FileType::Directory && !fs.is_dir_empty(d_ino) {
+            reply.error(ENOTEMPTY);
+            return;
+        }
+
         if dest_is_layer_f {
-            let mut layer_f = fs.overlay.layer_f.write();
-            layer_f.remove_child(newparent, d_ino, newname);
-            layer_f.inodes.remove(&d_ino);
+            {
+                let mut layer_f = fs.overlay.layer_f.write();
+                layer_f.remove_child(newparent, d_ino, newname);
+                layer_f.inodes.remove(&d_ino);
+            }
+            if let Some(old_dir_ino) = fs.cleanup_removed_layer_f_ino(d_ino) {
+                fs.overlay.layer_a.write().mark_deleted(old_dir_ino);
+            }
         } else {
-            let mut layer_a = fs.overlay.layer_a.write();
-            layer_a.mark_deleted(d_ino);
+            fs.overlay.layer_a.write().mark_deleted(d_ino);
+            fs.cleanup_deleted_backend_ino(d_ino);
         }
     }
 
     // Perform the Move
     if is_layer_f {
         // Case 1: Layer F Move
-        {
-            let mut layer_f = fs.overlay.layer_f.write();
-            layer_f.remove_child(parent, ino, name);
+        let mut layer_f = fs.overlay.layer_f.write();
+        layer_f.remove_child(parent, ino, name);
 
-            if let Some(meta) = layer_f.inodes.get_mut(&ino) {
-                meta.name = newname.to_os_string();
-                meta.parent = newparent;
-            }
-
-            layer_f.add_child(newparent, ino, newname.to_os_string());
+        if let Some(meta) = layer_f.inodes.get_mut(&ino) {
+            meta.name = newname.to_os_string();
+            meta.parent = newparent;
         }
+
+        layer_f.add_child(newparent, ino, newname.to_os_string());
     } else {
         // Case 2: Layer M Move (Tombstone + New Layer F + Layer D Dependency)
-        {
-            let mut layer_t = fs.overlay.layer_t.write();
-            layer_t.tombstone(ino);
-        }
+        fs.overlay.layer_t.write().tombstone(ino);
 
         fs.ensure_stat_fetched(ino);
 
-        let (size, kind, old_mtime, old_atime, old_mode, old_uid, old_gid) = {
+        let (size, dep_len, kind, old_mtime, old_atime, old_mode, old_uid, old_gid) = {
             let mut size = 0;
             let mut kind = FileType::RegularFile;
             let mut old_mtime = SystemTime::now();
@@ -146,8 +180,8 @@ pub fn rename(
                 }
             }
 
-            let layer_s = fs.overlay.layer_s.read();
-            if let Some(override_stat) = layer_s.overrides.get(&ino) {
+            let mut min_valid_size = None;
+            if let Some(override_stat) = fs.overlay.layer_s.write().overrides.remove(&ino) {
                 if let Some(m) = override_stat.mtime {
                     old_mtime = m;
                 }
@@ -157,6 +191,7 @@ pub fn rename(
                 if let Some(s) = override_stat.size {
                     size = s;
                 }
+                min_valid_size = override_stat.min_valid_size;
                 if let Some(m) = override_stat.mode {
                     old_mode = m;
                 }
@@ -168,10 +203,11 @@ pub fn rename(
                 }
             }
 
-            (size, kind, old_mtime, old_atime, old_mode, old_uid, old_gid)
+            let dep_len = min_valid_size.map_or(size, |m| m.min(size));
+            (size, dep_len, kind, old_mtime, old_atime, old_mode, old_uid, old_gid)
         };
 
-        let (new_ino, kind, size) = {
+        let (new_ino, kind) = {
             let mut layer_f = fs.overlay.layer_f.write();
             // Preserve the original inode number to prevent kernel dcache invalidation errors
             let new_ino = ino;
@@ -192,26 +228,27 @@ pub fn rename(
 
             layer_f.inodes.insert(new_ino, meta);
             layer_f.add_child(newparent, new_ino, newname.to_os_string());
-            (new_ino, kind, size)
+            (new_ino, kind)
         };
 
         if kind == FileType::Directory {
-            let mut layer_d = fs.overlay.layer_d.write();
-            layer_d.add_redirect(new_ino, ino);
+            fs.overlay.layer_d.write().add_redirect(new_ino, ino);
+        } else if kind == FileType::Symlink {
+            // Symlinks carry no file data extents; flush recreates the link target from LayerM.
         } else {
             use crate::layers::extent::{Extent, ExtentList};
             let mut layer_d = fs.overlay.layer_d.write();
-            layer_d.add_dependency(
-                new_ino,
-                ExtentList {
-                    extents: vec![Extent::Backend {
-                        file_offset: 0,
-                        ino,
-                        offset: 0,
-                        length: size,
-                    }],
-                },
-            );
+            let deps = if dep_len > 0 {
+                vec![Extent::Backend {
+                    file_offset: 0,
+                    ino,
+                    offset: 0,
+                    length: dep_len,
+                }]
+            } else {
+                vec![]
+            };
+            layer_d.add_dependency(new_ino, ExtentList { extents: deps });
 
             // Transplant pending modifications so they aren't lost
             if let Some(modified) = layer_d.modified_extents.remove(&ino) {

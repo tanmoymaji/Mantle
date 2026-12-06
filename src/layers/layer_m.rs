@@ -64,6 +64,8 @@ pub struct LayerM {
     pub backend_root: PathBuf,
     // Monotonic inode allocator for the in-memory index.
     next_ino: AtomicU64,
+    /// Incremented on every `rescan()` so background stat threads bail on stale generations.
+    pub generation: u64,
     pub inodes: FxHashMap<Inode, Metadata>,
     pub children: FxHashMap<Inode, Vec<Inode>>,
     pub name_index: FxHashMap<Inode, FxHashMap<OsString, Inode>>,
@@ -74,6 +76,7 @@ impl LayerM {
         let mut layer = Self {
             backend_root: backend_root.as_ref().to_path_buf(),
             next_ino: AtomicU64::new(ROOT_INODE),
+            generation: 0,
             inodes: FxHashMap::default(),
             children: FxHashMap::default(),
             name_index: FxHashMap::default(),
@@ -92,6 +95,7 @@ impl LayerM {
         self.name_index = fresh.name_index;
         self.next_ino
             .store(fresh.next_ino.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -146,6 +150,14 @@ impl LayerM {
             let path = entry.path();
             if path == self.backend_root {
                 continue; // Skip root as it's already added
+            }
+            if path
+                .strip_prefix(&self.backend_root)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .is_some_and(|c| c.as_os_str() == OsStr::new(crate::fuse::STAGING_DIR_NAME))
+            {
+                continue;
             }
 
             let parent_path = path.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -239,14 +251,15 @@ impl LayerM {
             let mut pending = Vec::new();
 
             // Gather all pending inodes quickly
-            {
+            let expected_gen = {
                 let layer = shared.read();
                 for (ino, meta) in &layer.inodes {
                     if !meta.stat_fetched {
                         pending.push(*ino);
                     }
                 }
-            }
+                layer.generation
+            };
 
             // Sort by inode to align with discovery order and mitigate completely random I/O
             pending.sort_unstable();
@@ -266,6 +279,9 @@ impl LayerM {
                 for &ino in chunk {
                     let path = {
                         let layer = shared.read();
+                        if layer.generation != expected_gen {
+                            return;
+                        }
                         if layer.inodes.get(&ino).map_or(false, |m| m.stat_fetched) {
                             continue;
                         }
@@ -282,6 +298,9 @@ impl LayerM {
                 // Apply batch under one write lock
                 if !batch.is_empty() {
                     let mut layer = shared.write();
+                    if layer.generation != expected_gen {
+                        return;
+                    }
                     for (ino, fs_meta) in batch {
                         if let Some(meta) = layer.inodes.get_mut(&ino) {
                             meta.size = fs_meta.len();
@@ -360,5 +379,25 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(layer.rescan().is_err());
         assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("keep.txt")).is_some());
+    }
+
+    #[test]
+    fn test_scan_skips_staging_and_rescan_bumps_generation() {
+        let dir = temp_backend_dir("gen_staging");
+        fs::create_dir_all(dir.join(crate::fuse::STAGING_DIR_NAME)).unwrap();
+        fs::write(dir.join(crate::fuse::STAGING_DIR_NAME).join("temp.bin"), b"x").unwrap();
+        fs::write(dir.join("real.txt"), b"ok").unwrap();
+
+        let mut layer = LayerM::new(&dir).unwrap();
+        assert_eq!(layer.generation, 0);
+        assert!(layer
+            .lookup_ino(ROOT_INODE, OsStr::new(crate::fuse::STAGING_DIR_NAME))
+            .is_none());
+        assert!(layer.lookup_ino(ROOT_INODE, OsStr::new("real.txt")).is_some());
+
+        layer.rescan().unwrap();
+        assert_eq!(layer.generation, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,9 @@ pub struct StatOverride {
     pub atime: Option<SystemTime>,
     pub ctime: Option<SystemTime>,
     pub size: Option<u64>,
+    /// Minimum size this backend file was ever truncated down to, so subsequent
+    /// extends zero-fill the gap instead of exposing stale backend bytes.
+    pub min_valid_size: Option<u64>,
     pub mode: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,

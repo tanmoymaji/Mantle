@@ -1,3 +1,4 @@
+pub mod copy_file_range;
 pub mod create;
 pub mod getattr;
 pub mod lookup;

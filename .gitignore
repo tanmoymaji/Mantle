@@ -3,3 +3,4 @@ target
 Cargo.lock
 mantlefs
 tests
+.agents/

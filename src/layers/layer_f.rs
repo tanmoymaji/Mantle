@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
 pub struct NewInodeMeta {
     pub name: OsString,
@@ -25,6 +26,7 @@ pub struct LayerF {
     pub children: FxHashMap<u64, BTreeMap<i64, u64>>,
     pub name_index: FxHashMap<u64, FxHashMap<OsString, u64>>,
     pub file_extents: FxHashMap<u64, crate::layers::extent::ExtentList>,
+    pub symlink_targets: FxHashMap<u64, PathBuf>,
     next_ino: u64,
     next_offset: i64,
 }
@@ -36,6 +38,7 @@ impl LayerF {
             children: FxHashMap::default(),
             name_index: FxHashMap::default(),
             file_extents: FxHashMap::default(),
+            symlink_targets: FxHashMap::default(),
             next_ino: start_ino,
             next_offset: 1_000_000_000_000_000_000,
         }

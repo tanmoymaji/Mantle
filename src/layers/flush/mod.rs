@@ -69,6 +69,7 @@ fn clear_overlay_guards(
     layer_f.children.clear();
     layer_f.name_index.clear();
     layer_f.file_extents.clear();
+    layer_f.symlink_targets.clear();
     layer_d.modified_extents.clear();
     layer_d.dependencies.clear();
     layer_d.directory_redirects.clear();
@@ -244,9 +245,13 @@ pub fn flush_to_backend(
                 layer_f_dirs.push(pending);
             }
         } else if meta.kind == fuser::FileType::Symlink {
-            let orig_path = layer_m_read.get_full_path(ino);
+            let target_res = if let Some(link_target) = layer_f.symlink_targets.get(&ino) {
+                Ok(link_target.clone())
+            } else {
+                std::fs::read_link(layer_m_read.get_full_path(ino))
+            };
             let staging_path = staging_layer_f_dir.join(ino.to_string());
-            match std::fs::read_link(&orig_path)
+            match target_res
                 .and_then(|link_target| std::os::unix::fs::symlink(&link_target, &staging_path))
             {
                 Ok(()) => {
@@ -254,7 +259,7 @@ pub fn flush_to_backend(
                     deferred_metadata.push(pending);
                 }
                 Err(e) => {
-                    error!("Failed to stage symlink {:?}: {}", orig_path, e);
+                    error!("Failed to stage symlink inode {}: {}", ino, e);
                     has_errors = true;
                 }
             }

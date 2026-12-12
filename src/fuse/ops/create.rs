@@ -48,25 +48,12 @@ pub fn create(
 
     let attr = create_file_attr(ino, 0, FileType::RegularFile, now, now, now, ((mode & !umask) & 0o7777) as u16, req.uid(), req.gid());
 
-    drop(layer_f); // Prevent deadlock with update_parent_times
+    drop(layer_f); // Prevent deadlock with commit_new_layer_f_entry
 
-    if fs.overlay.wal.read().is_some() {
-        if let Some(p_ref) = fs.wal_node_ref(parent) {
-            let mut ops = Vec::new();
-            fs.wal_push_layer_f_inode(ino, &mut ops);
-            ops.push(crate::layers::wal::WalOp::AddLayerFChild {
-                parent: p_ref,
-                name: name.to_os_string(),
-                child: ino,
-            });
-            if fs.overlay.log_wal(&ops).is_err() {
-                reply.error(libc::EIO);
-                return;
-            }
-        }
-    }
-
-    if fs.update_parent_times(parent).is_err() {
+    if fs
+        .commit_new_layer_f_entry(parent, ino, name, Vec::new())
+        .is_err()
+    {
         reply.error(libc::EIO);
         return;
     }

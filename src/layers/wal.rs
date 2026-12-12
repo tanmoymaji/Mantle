@@ -286,6 +286,10 @@ pub enum WalOp {
         ino: u64,
         extents: Option<Vec<WalExtent>>,
     },
+    PutLayerFSymlink {
+        ino: u64,
+        target: Option<PathBuf>,
+    },
     PutLayerDModified {
         rel_path: PathBuf,
         extents: Option<Vec<WalExtent>>,
@@ -313,6 +317,14 @@ pub enum WalOp {
 pub struct OverlayWal {
     file: File,
     path: PathBuf,
+}
+
+#[cfg(test)]
+impl OverlayWal {
+    pub(crate) fn reopen_readonly_for_test(&mut self) -> io::Result<()> {
+        self.file = OpenOptions::new().read(true).open(&self.path)?;
+        Ok(())
+    }
 }
 
 impl OverlayWal {
@@ -519,6 +531,14 @@ impl OverlayWal {
                         }
                         None => {
                             layer_f.file_extents.remove(&ino);
+                        }
+                    },
+                    WalOp::PutLayerFSymlink { ino, target } => match target {
+                        Some(t) => {
+                            layer_f.symlink_targets.insert(ino, t);
+                        }
+                        None => {
+                            layer_f.symlink_targets.remove(&ino);
                         }
                     },
                     WalOp::PutLayerDModified { rel_path, extents } => {
@@ -984,6 +1004,68 @@ mod tests {
         ov_arc.clear_wal().unwrap();
         assert!(!ov_arc.is_wal_degraded());
         assert!(ov_arc.sync_wal().is_ok());
+
+        let _ = std::fs::remove_dir_all(&backend);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn test_wal_symlink_replay_and_flush() {
+        let backend = temp_dir("wal_symlink_backend");
+        let state_dir = temp_dir("wal_symlink_state");
+
+        {
+            let layer_m = LayerM::new(&backend).unwrap();
+            let overlay =
+                MantleOverlay::with_nvme_state(state_dir.clone(), &layer_m, false).unwrap();
+            let now = SystemTime::now();
+            let ino = overlay.layer_f.write().allocate_inode();
+            overlay
+                .log_wal(&[
+                    WalOp::PutLayerFInode {
+                        ino,
+                        meta: Some(WalNewInodeMeta {
+                            name: "my_link".into(),
+                            parent: NodeRef::Root,
+                            kind: WalFileType::Symlink,
+                            size: 13,
+                            mtime: now,
+                            ctime: now,
+                            atime: now,
+                            mode: 0o777,
+                            uid: unsafe { libc::getuid() },
+                            gid: unsafe { libc::getgid() },
+                        }),
+                    },
+                    WalOp::PutLayerFSymlink {
+                        ino,
+                        target: Some(PathBuf::from("target/sub.txt")),
+                    },
+                    WalOp::AddLayerFChild {
+                        parent: NodeRef::Root,
+                        name: "my_link".into(),
+                        child: ino,
+                    },
+                ])
+                .unwrap();
+            overlay.sync_wal().unwrap();
+        }
+
+        let layer_m = Arc::new(RwLock::new(LayerM::new(&backend).unwrap()));
+        let overlay = Arc::new(
+            MantleOverlay::with_nvme_state(state_dir.clone(), &layer_m.read(), false).unwrap(),
+        );
+        let lock = Arc::new(RwLock::new(()));
+        assert_eq!(
+            flush_to_backend(backend.to_str().unwrap(), &layer_m, &overlay, &lock),
+            FlushOutcome::Committed
+        );
+        let meta = std::fs::symlink_metadata(backend.join("my_link")).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(backend.join("my_link")).unwrap(),
+            PathBuf::from("target/sub.txt")
+        );
 
         let _ = std::fs::remove_dir_all(&backend);
         let _ = std::fs::remove_dir_all(&state_dir);

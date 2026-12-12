@@ -41,6 +41,11 @@ pub(crate) fn create_file_attr(
 
 pub const STAGING_DIR_NAME: &str = ".mantle_staging";
 
+enum ParentTimesPrev {
+    LayerF(SystemTime, SystemTime),
+    LayerS(Option<crate::layers::layer_s::StatOverride>),
+}
+
 pub struct MantleFS {
     pub(crate) layer_m: Arc<RwLock<LayerM>>,
     pub(crate) overlay: Arc<MantleOverlay>,
@@ -187,36 +192,114 @@ impl MantleFS {
         }
     }
 
-    pub(crate) fn update_parent_times(&self, parent_ino: u64) -> std::io::Result<()> {
-        let now = SystemTime::now();
-        let mut in_layer_f = false;
+    pub(crate) fn rollback_new_layer_f_entry(&self, parent: u64, ino: u64, name: &OsStr) {
+        let mut layer_f = self.overlay.layer_f.write();
+        layer_f.remove_child(parent, ino, name);
+        layer_f.inodes.remove(&ino);
+        layer_f.symlink_targets.remove(&ino);
+    }
 
+    fn apply_parent_times(&self, parent_ino: u64) -> (bool, ParentTimesPrev) {
+        let now = SystemTime::now();
         {
             let mut layer_f = self.overlay.layer_f.write();
             if let Some(meta) = layer_f.inodes.get_mut(&parent_ino) {
+                let prev = ParentTimesPrev::LayerF(meta.mtime, meta.ctime);
                 meta.mtime = now;
                 meta.ctime = now;
-                in_layer_f = true;
+                return (true, prev);
             }
         }
+        let mut layer_s = self.overlay.layer_s.write();
+        let prev = ParentTimesPrev::LayerS(layer_s.overrides.get(&parent_ino).cloned());
+        let entry = layer_s
+            .overrides
+            .entry(parent_ino)
+            .or_insert_with(crate::layers::layer_s::StatOverride::default);
+        entry.mtime = Some(now);
+        entry.ctime = Some(now);
+        (false, prev)
+    }
 
-        if !in_layer_f {
-            let mut layer_s = self.overlay.layer_s.write();
-            let entry = layer_s
-                .overrides
-                .entry(parent_ino)
-                .or_insert_with(|| crate::layers::layer_s::StatOverride::default());
-            entry.mtime = Some(now);
-            entry.ctime = Some(now);
+    fn restore_parent_times(&self, parent_ino: u64, prev: ParentTimesPrev) {
+        match prev {
+            ParentTimesPrev::LayerF(mtime, ctime) => {
+                if let Some(meta) = self.overlay.layer_f.write().inodes.get_mut(&parent_ino) {
+                    meta.mtime = mtime;
+                    meta.ctime = ctime;
+                }
+            }
+            ParentTimesPrev::LayerS(prev_override) => {
+                let mut layer_s = self.overlay.layer_s.write();
+                match prev_override {
+                    Some(stat) => {
+                        layer_s.overrides.insert(parent_ino, stat);
+                    }
+                    None => {
+                        layer_s.overrides.remove(&parent_ino);
+                    }
+                }
+            }
         }
+    }
 
+    fn push_parent_times_wal(
+        &self,
+        parent_ino: u64,
+        in_layer_f: bool,
+        ops: &mut Vec<crate::layers::wal::WalOp>,
+    ) {
+        if in_layer_f {
+            self.wal_push_layer_f_inode(parent_ino, ops);
+        } else {
+            self.wal_push_layer_s(parent_ino, ops);
+        }
+    }
+
+    pub(crate) fn commit_new_layer_f_entry(
+        &self,
+        parent: u64,
+        ino: u64,
+        name: &OsStr,
+        extra_ops: Vec<crate::layers::wal::WalOp>,
+    ) -> std::io::Result<()> {
+        let has_wal = self.overlay.wal.read().is_some();
+        let p_ref = if has_wal {
+            let Some(p_ref) = self.wal_node_ref(parent) else {
+                self.rollback_new_layer_f_entry(parent, ino, name);
+                return Err(std::io::Error::other("missing WAL node reference for parent"));
+            };
+            Some(p_ref)
+        } else {
+            None
+        };
+
+        let (in_layer_f, prev_parent) = self.apply_parent_times(parent);
+
+        if let Some(p_ref) = p_ref {
+            let mut ops = Vec::with_capacity(3 + extra_ops.len());
+            self.wal_push_layer_f_inode(ino, &mut ops);
+            ops.extend(extra_ops);
+            ops.push(crate::layers::wal::WalOp::AddLayerFChild {
+                parent: p_ref,
+                name: name.to_os_string(),
+                child: ino,
+            });
+            self.push_parent_times_wal(parent, in_layer_f, &mut ops);
+            if let Err(e) = self.overlay.log_wal(&ops) {
+                self.rollback_new_layer_f_entry(parent, ino, name);
+                self.restore_parent_times(parent, prev_parent);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_parent_times(&self, parent_ino: u64) -> std::io::Result<()> {
+        let (in_layer_f, _) = self.apply_parent_times(parent_ino);
         if self.overlay.wal.read().is_some() {
             let mut ops = Vec::new();
-            if in_layer_f {
-                self.wal_push_layer_f_inode(parent_ino, &mut ops);
-            } else {
-                self.wal_push_layer_s(parent_ino, &mut ops);
-            }
+            self.push_parent_times_wal(parent_ino, in_layer_f, &mut ops);
             self.overlay.log_wal(&ops)?;
         }
         Ok(())
@@ -352,6 +435,7 @@ impl MantleFS {
         let mut actions = Vec::new();
         {
             let mut layer_f = self.overlay.layer_f.write();
+            layer_f.symlink_targets.remove(&ino);
             if let Some(mut exts) = layer_f.file_extents.remove(&ino) {
                 actions.extend(exts.truncate_past(0));
             }
@@ -367,6 +451,7 @@ impl MantleFS {
             use crate::layers::wal::WalOp;
             self.overlay.log_wal(&[
                 WalOp::PutLayerFExtents { ino, extents: None },
+                WalOp::PutLayerFSymlink { ino, target: None },
                 WalOp::PutLayerDDep {
                     layer_f_ino: ino,
                     extents: None,
@@ -661,6 +746,31 @@ impl Filesystem for MantleFS {
             Err(_) => reply.error(libc::EIO),
         }
     }
+
+    fn readlink(&mut self, req: &Request, ino: u64, reply: fuser::ReplyData) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
+        ops::readlink::readlink(self, req, ino, reply);
+    }
+
+    fn symlink(
+        &mut self,
+        req: &Request,
+        parent: u64,
+        link_name: &OsStr,
+        target: &std::path::Path,
+        reply: ReplyEntry,
+    ) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
+        ops::symlink::symlink(self, req, parent, link_name, target, reply);
+    }
+
+    fn statfs(&mut self, req: &Request, ino: u64, reply: fuser::ReplyStatfs) {
+        let lock = self.global_lock.clone();
+        let _guard = lock.read();
+        ops::statfs::statfs(self, req, ino, reply);
+    }
 }
 
 #[cfg(test)]
@@ -768,5 +878,68 @@ mod tests {
         assert!(!overlay.layer_c.read().blocks.contains_key(&cid));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commit_new_layer_f_entry_rolls_back_on_wal_error() {
+        let backend = temp_dir("rollback_backend");
+        let state_dir = temp_dir("rollback_state");
+
+        let layer_m = Arc::new(RwLock::new(LayerM::new(&backend).unwrap()));
+        let overlay = Arc::new(
+            MantleOverlay::with_nvme_state(state_dir.clone(), &layer_m.read(), false).unwrap(),
+        );
+        overlay
+            .wal
+            .write()
+            .as_mut()
+            .unwrap()
+            .reopen_readonly_for_test()
+            .unwrap();
+        let fs = MantleFS::new(layer_m, overlay.clone(), Arc::new(RwLock::new(())));
+
+        let ino = {
+            let mut lf = overlay.layer_f.write();
+            let ino = lf.allocate_inode();
+            let now = SystemTime::now();
+            lf.inodes.insert(
+                ino,
+                NewInodeMeta {
+                    name: "bad_link".into(),
+                    parent: ROOT_INODE,
+                    kind: FileType::Symlink,
+                    size: 6,
+                    mtime: now,
+                    ctime: now,
+                    atime: now,
+                    mode: 0o777,
+                    uid: 1000,
+                    gid: 1000,
+                },
+            );
+            lf.symlink_targets.insert(ino, PathBuf::from("target"));
+            lf.add_child(ROOT_INODE, ino, "bad_link".into());
+            ino
+        };
+
+        let res = fs.commit_new_layer_f_entry(
+            ROOT_INODE,
+            ino,
+            OsStr::new("bad_link"),
+            vec![crate::layers::wal::WalOp::PutLayerFSymlink {
+                ino,
+                target: Some(PathBuf::from("target")),
+            }],
+        );
+        assert!(res.is_err());
+        assert!(overlay.is_wal_degraded());
+        let lf = overlay.layer_f.read();
+        assert!(!lf.inodes.contains_key(&ino));
+        assert!(!lf.symlink_targets.contains_key(&ino));
+        assert!(lf.name_index.get(&ROOT_INODE).is_none_or(|m| m.is_empty()));
+        assert!(!overlay.layer_s.read().overrides.contains_key(&ROOT_INODE));
+
+        let _ = fs::remove_dir_all(&backend);
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

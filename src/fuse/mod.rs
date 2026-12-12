@@ -95,7 +95,99 @@ impl MantleFS {
         }
     }
 
-    pub(crate) fn update_parent_times(&self, parent_ino: u64) {
+    pub(crate) fn wal_node_ref(&self, ino: u64) -> Option<crate::layers::wal::NodeRef> {
+        let layer_m = self.layer_m.read();
+        let layer_f = self.overlay.layer_f.read();
+        crate::layers::wal::NodeRef::from_ino(ino, &layer_m, &layer_f)
+    }
+
+    pub(crate) fn wal_push_layer_f_inode(
+        &self,
+        ino: u64,
+        ops: &mut Vec<crate::layers::wal::WalOp>,
+    ) {
+        use crate::layers::wal::{NodeRef, WalNewInodeMeta, WalOp};
+        let layer_m = self.layer_m.read();
+        let layer_f = self.overlay.layer_f.read();
+        let meta = layer_f.inodes.get(&ino).and_then(|m| {
+            let parent = NodeRef::from_ino(m.parent, &layer_m, &layer_f)?;
+            Some(WalNewInodeMeta {
+                name: m.name.clone(),
+                parent,
+                kind: m.kind.into(),
+                size: m.size,
+                mtime: m.mtime,
+                ctime: m.ctime,
+                atime: m.atime,
+                mode: m.mode,
+                uid: m.uid,
+                gid: m.gid,
+            })
+        });
+        ops.push(WalOp::PutLayerFInode { ino, meta });
+    }
+
+    pub(crate) fn wal_push_layer_f_extents(
+        &self,
+        ino: u64,
+        ops: &mut Vec<crate::layers::wal::WalOp>,
+    ) {
+        use crate::layers::wal::{extents_to_wal, WalOp};
+        let layer_m = self.layer_m.read();
+        let layer_f = self.overlay.layer_f.read();
+        let extents = layer_f
+            .file_extents
+            .get(&ino)
+            .and_then(|list| extents_to_wal(&list.extents, &layer_m));
+        ops.push(WalOp::PutLayerFExtents { ino, extents });
+    }
+
+    pub(crate) fn wal_push_layer_d_modified(
+        &self,
+        ino: u64,
+        ops: &mut Vec<crate::layers::wal::WalOp>,
+    ) {
+        use crate::layers::wal::{backend_rel_path, extents_to_wal, WalOp};
+        let layer_m = self.layer_m.read();
+        let Some(rel_path) = backend_rel_path(ino, &layer_m) else {
+            return;
+        };
+        let layer_d = self.overlay.layer_d.read();
+        let extents = layer_d
+            .modified_extents
+            .get(&ino)
+            .and_then(|list| extents_to_wal(&list.extents, &layer_m));
+        ops.push(WalOp::PutLayerDModified { rel_path, extents });
+    }
+
+    pub(crate) fn wal_push_layer_s(&self, ino: u64, ops: &mut Vec<crate::layers::wal::WalOp>) {
+        use crate::layers::wal::{backend_rel_path, WalOp, WalStatOverride};
+        let layer_m = self.layer_m.read();
+        let Some(rel_path) = backend_rel_path(ino, &layer_m) else {
+            return;
+        };
+        let layer_s = self.overlay.layer_s.read();
+        let stat = layer_s.overrides.get(&ino).map(WalStatOverride::from);
+        ops.push(WalOp::PutLayerSOverride { rel_path, stat });
+    }
+
+    pub(crate) fn wal_push_layer_c_block(
+        &self,
+        id: u64,
+        ops: &mut Vec<crate::layers::wal::WalOp>,
+    ) {
+        let layer_c = self.overlay.layer_c.read();
+        if let Some(m) = layer_c.blocks.get(&id) {
+            ops.push(crate::layers::wal::WalOp::LayerCPutBlock {
+                id,
+                file_offset: m.file_offset,
+                length: m.length,
+                ref_count: m.ref_count,
+            });
+        }
+    }
+
+    pub(crate) fn update_parent_times(&self, parent_ino: u64) -> std::io::Result<()> {
         let now = SystemTime::now();
         let mut in_layer_f = false;
 
@@ -117,6 +209,17 @@ impl MantleFS {
             entry.mtime = Some(now);
             entry.ctime = Some(now);
         }
+
+        if self.overlay.wal.read().is_some() {
+            let mut ops = Vec::new();
+            if in_layer_f {
+                self.wal_push_layer_f_inode(parent_ino, &mut ops);
+            } else {
+                self.wal_push_layer_s(parent_ino, &mut ops);
+            }
+            self.overlay.log_wal(&ops)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_backend_parent(&self, ino: u64) -> u64 {
@@ -128,18 +231,40 @@ impl MantleFS {
             .unwrap_or(ino)
     }
 
-    pub(crate) fn apply_ref_actions(&self, actions: Vec<crate::layers::extent::RefAction>) {
+    pub(crate) fn apply_ref_actions(
+        &self,
+        actions: Vec<crate::layers::extent::RefAction>,
+    ) -> std::io::Result<()> {
         if actions.is_empty() {
-            return;
+            return Ok(());
         }
         use crate::layers::extent::RefAction;
-        let mut layer_c = self.overlay.layer_c.write();
-        for action in actions {
-            match action {
-                RefAction::Increment(id) => layer_c.increment_ref(id),
-                RefAction::Decrement(id) => layer_c.decrement_ref(id),
+        use crate::layers::wal::WalOp;
+        let has_wal = self.overlay.wal.read().is_some();
+        let mut ops = Vec::new();
+        {
+            let mut layer_c = self.overlay.layer_c.write();
+            for action in actions {
+                let id = match action {
+                    RefAction::Increment(id) => {
+                        layer_c.increment_ref(id);
+                        id
+                    }
+                    RefAction::Decrement(id) => {
+                        layer_c.decrement_ref(id);
+                        id
+                    }
+                };
+                if has_wal {
+                    let ref_count = layer_c.blocks.get(&id).map_or(0, |m| m.ref_count);
+                    ops.push(WalOp::LayerCSetRef { id, ref_count });
+                }
             }
         }
+        if !ops.is_empty() {
+            self.overlay.log_wal(&ops)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn entry_exists(&self, parent: u64, name: &OsStr) -> bool {
@@ -223,7 +348,7 @@ impl MantleFS {
         node_ino == ancestor_ino
     }
 
-    pub(crate) fn cleanup_removed_layer_f_ino(&self, ino: u64) -> Option<u64> {
+    pub(crate) fn cleanup_removed_layer_f_ino(&self, ino: u64) -> std::io::Result<Option<u64>> {
         let mut actions = Vec::new();
         {
             let mut layer_f = self.overlay.layer_f.write();
@@ -237,11 +362,25 @@ impl MantleFS {
             layer_d.directory_redirects.remove(&ino)
         };
         self.overlay.layer_s.write().overrides.remove(&ino);
-        self.apply_ref_actions(actions);
-        redirect_old
+        self.apply_ref_actions(actions)?;
+        if self.overlay.wal.read().is_some() {
+            use crate::layers::wal::WalOp;
+            self.overlay.log_wal(&[
+                WalOp::PutLayerFExtents { ino, extents: None },
+                WalOp::PutLayerDDep {
+                    layer_f_ino: ino,
+                    extents: None,
+                },
+                WalOp::PutLayerDRedirect {
+                    layer_f_ino: ino,
+                    old_rel_path: None,
+                },
+            ])?;
+        }
+        Ok(redirect_old)
     }
 
-    pub(crate) fn cleanup_deleted_backend_ino(&self, ino: u64) {
+    pub(crate) fn cleanup_deleted_backend_ino(&self, ino: u64) -> std::io::Result<()> {
         let actions = {
             let mut layer_d = self.overlay.layer_d.write();
             layer_d
@@ -251,7 +390,24 @@ impl MantleFS {
                 .unwrap_or_default()
         };
         self.overlay.layer_s.write().overrides.remove(&ino);
-        self.apply_ref_actions(actions);
+        self.apply_ref_actions(actions)?;
+        if self.overlay.wal.read().is_some() {
+            use crate::layers::wal::{backend_rel_path, WalOp};
+            let rel_opt = backend_rel_path(ino, &self.layer_m.read());
+            if let Some(rel_path) = rel_opt {
+                self.overlay.log_wal(&[
+                    WalOp::PutLayerDModified {
+                        rel_path: rel_path.clone(),
+                        extents: None,
+                    },
+                    WalOp::PutLayerSOverride {
+                        rel_path,
+                        stat: None,
+                    },
+                ])?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn get_merged_backend_attr(&self, ino: u64) -> Option<fuser::FileAttr> {
@@ -477,6 +633,34 @@ impl Filesystem for MantleFS {
             self, req, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags, reply,
         );
     }
+
+    fn fsync(
+        &mut self,
+        _req: &Request,
+        _ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        match self.overlay.sync_wal() {
+            Ok(()) => reply.ok(),
+            Err(_) => reply.error(libc::EIO),
+        }
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _req: &Request,
+        _ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        match self.overlay.sync_wal() {
+            Ok(()) => reply.ok(),
+            Err(_) => reply.error(libc::EIO),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -579,7 +763,7 @@ mod tests {
                 }],
             },
         );
-        fs.cleanup_deleted_backend_ino(f_ino);
+        fs.cleanup_deleted_backend_ino(f_ino).unwrap();
         assert!(!overlay.layer_d.read().modified_extents.contains_key(&f_ino));
         assert!(!overlay.layer_c.read().blocks.contains_key(&cid));
 

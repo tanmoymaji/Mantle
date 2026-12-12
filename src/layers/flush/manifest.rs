@@ -490,8 +490,15 @@ pub(super) fn finalize_staging(
 }
 
 /// Resumes an interrupted flush if `<source_dir>/.mantle_staging/commit_manifest.json`
-/// exists, rolling forward any remaining operations and cleaning up staging.
-pub fn resume_interrupted_flush(source_dir: &str) -> io::Result<bool> {
+/// exists, invoking `before_finalize` after Step 3 commits and before `commit_manifest.json`
+/// is unlinked.
+pub(super) fn resume_interrupted_flush_with<F>(
+    source_dir: &str,
+    before_finalize: F,
+) -> io::Result<bool>
+where
+    F: FnOnce() -> io::Result<()>,
+{
     let source_path = Path::new(source_dir);
     let staging_dir = source_path.join(STAGING_DIR_NAME);
     match std::fs::symlink_metadata(&staging_dir) {
@@ -520,6 +527,13 @@ pub fn resume_interrupted_flush(source_dir: &str) -> io::Result<bool> {
         return Err(e);
     }
     sync_step_barrier(source_path)?;
+    before_finalize()?;
     finalize_staging(&staging_dir, &manifest_path, source_path)?;
     Ok(true)
+}
+
+/// Resumes an interrupted flush if `<source_dir>/.mantle_staging/commit_manifest.json`
+/// exists, rolling forward any remaining operations and cleaning up staging.
+pub fn resume_interrupted_flush(source_dir: &str) -> io::Result<bool> {
+    resume_interrupted_flush_with(source_dir, || Ok(()))
 }

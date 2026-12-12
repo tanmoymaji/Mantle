@@ -22,6 +22,10 @@ pub fn setattr(
     _flags: Option<u32>,
     reply: ReplyAttr,
 ) {
+    if fs.overlay.is_wal_degraded() {
+        reply.error(libc::EIO);
+        return;
+    }
     let mut attr = None;
 
     // Priority 1: Check if the inode exists in Layer F (newly created or fully copied files).
@@ -97,9 +101,33 @@ pub fn setattr(
         }
     }
 
-    fs.apply_ref_actions(ref_actions);
+    if fs.apply_ref_actions(ref_actions).is_err() {
+        reply.error(libc::EIO);
+        return;
+    }
 
     if let Some(a) = attr {
+        if fs.overlay.wal.read().is_some() {
+            let mut ops = Vec::new();
+            fs.wal_push_layer_f_inode(ino, &mut ops);
+            if size.is_some() {
+                fs.wal_push_layer_f_extents(ino, &mut ops);
+                let layer_m = fs.layer_m.read();
+                let layer_d = fs.overlay.layer_d.read();
+                let extents = layer_d
+                    .dependencies
+                    .get(&ino)
+                    .and_then(|list| crate::layers::wal::extents_to_wal(&list.extents, &layer_m));
+                ops.push(crate::layers::wal::WalOp::PutLayerDDep {
+                    layer_f_ino: ino,
+                    extents,
+                });
+            }
+            if fs.overlay.log_wal(&ops).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
+        }
         reply.attr(&TTL, &a);
         return;
     }
@@ -172,7 +200,22 @@ pub fn setattr(
                 }
             }
         }
-        fs.apply_ref_actions(backend_ref_actions);
+        if fs.apply_ref_actions(backend_ref_actions).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+
+        if fs.overlay.wal.read().is_some() {
+            let mut ops = Vec::new();
+            fs.wal_push_layer_s(ino, &mut ops);
+            if size.is_some() {
+                fs.wal_push_layer_d_modified(ino, &mut ops);
+            }
+            if fs.overlay.log_wal(&ops).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
+        }
 
         if let Some(attr) = fs.get_merged_backend_attr(ino) {
             reply.attr(&TTL, &attr);

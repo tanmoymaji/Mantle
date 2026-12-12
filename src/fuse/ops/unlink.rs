@@ -4,6 +4,10 @@ use libc::ENOENT;
 use std::ffi::OsStr;
 
 pub fn unlink(fs: &mut MantleFS, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    if fs.overlay.is_wal_degraded() {
+        reply.error(libc::EIO);
+        return;
+    }
     let mut target_ino = None;
     let mut is_layer_f = false;
 
@@ -48,13 +52,56 @@ pub fn unlink(fs: &mut MantleFS, _req: &Request, parent: u64, name: &OsStr, repl
                 layer_f.remove_child(parent, ino, name);
                 layer_f.inodes.remove(&ino);
             }
-            fs.cleanup_removed_layer_f_ino(ino);
+            if fs.overlay.wal.read().is_some() {
+                if let Some(p_ref) = fs.wal_node_ref(parent) {
+                    use crate::layers::wal::WalOp;
+                    if fs
+                        .overlay
+                        .log_wal(&[
+                            WalOp::RemoveLayerFChild {
+                                parent: p_ref,
+                                name: name.to_os_string(),
+                                child: ino,
+                            },
+                            WalOp::PutLayerFInode { ino, meta: None },
+                        ])
+                        .is_err()
+                    {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                }
+            }
+            if fs.cleanup_removed_layer_f_ino(ino).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
         } else {
             fs.overlay.layer_a.write().mark_deleted(ino);
-            fs.cleanup_deleted_backend_ino(ino);
+            if fs.overlay.wal.read().is_some() {
+                if let Some(rel_path) =
+                    crate::layers::wal::backend_rel_path(ino, &fs.layer_m.read())
+                {
+                    if fs
+                        .overlay
+                        .log_wal(&[crate::layers::wal::WalOp::MarkDeleted { rel_path }])
+                        .is_err()
+                    {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                }
+            }
+            if fs.cleanup_deleted_backend_ino(ino).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
         }
 
-        fs.update_parent_times(parent);
+        if fs.update_parent_times(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         reply.ok();
     } else {
         reply.error(ENOENT);

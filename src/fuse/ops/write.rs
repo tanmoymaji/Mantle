@@ -24,6 +24,10 @@ pub fn write(
         reply.error(libc::EINVAL);
         return;
     }
+    if fs.overlay.is_wal_degraded() {
+        reply.error(libc::EIO);
+        return;
+    }
     let offset = offset as u64;
     let length = data.len() as u64;
     let now = SystemTime::now();
@@ -104,7 +108,26 @@ pub fn write(
     }
 
     // 3. Apply Ref Actions to LayerC
-    fs.apply_ref_actions(ref_actions);
+    if fs.apply_ref_actions(ref_actions).is_err() {
+        reply.error(libc::EIO);
+        return;
+    }
+
+    if fs.overlay.wal.read().is_some() {
+        let mut ops = Vec::new();
+        fs.wal_push_layer_c_block(cache_id, &mut ops);
+        if updated {
+            fs.wal_push_layer_f_inode(ino, &mut ops);
+            fs.wal_push_layer_f_extents(ino, &mut ops);
+        } else {
+            fs.wal_push_layer_d_modified(ino, &mut ops);
+            fs.wal_push_layer_s(ino, &mut ops);
+        }
+        if fs.overlay.log_wal(&ops).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+    }
 
     reply.written(length as u32);
 }

@@ -47,6 +47,12 @@ impl LayerF {
         ino
     }
 
+    pub fn set_next_ino(&mut self, next: u64) {
+        if next > self.next_ino {
+            self.next_ino = next;
+        }
+    }
+
     pub fn add_child(&mut self, parent: u64, child: u64, name: OsString) {
         let offset = self.next_offset;
         self.next_offset += 1;

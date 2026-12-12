@@ -11,7 +11,8 @@ use self::fs_ops::{
     sync_step_barrier, PendingMetadata,
 };
 use self::manifest::{
-    execute_manifest, finalize_staging, save_manifest, CommitManifest, ManifestOp, MANIFEST_FILE,
+    execute_manifest, finalize_staging, resume_interrupted_flush_with, save_manifest, CommitManifest,
+    ManifestOp, MANIFEST_FILE,
 };
 use self::upload::{collect_layer_c_writes, upload_layer_c_writes, LayerCWrite};
 use crate::fuse::STAGING_DIR_NAME;
@@ -75,6 +76,9 @@ fn clear_overlay_guards(
     layer_t.tombstoned_inodes.clear();
     layer_s.overrides.clear();
     layer_c.clear();
+    if let Err(e) = layer_c.sync() {
+        error!("Failed to sync truncated LayerC stage file: {}", e);
+    }
 }
 
 fn clear_overlay(overlay: &MantleOverlay) {
@@ -103,10 +107,15 @@ pub fn resume_flush_live(
     global_lock: &Arc<RwLock<()>>,
 ) -> ResumeOutcome {
     let _guard = global_lock.write();
-    match resume_interrupted_flush(source_dir) {
+    match resume_interrupted_flush_with(source_dir, || {
+        // Clear & sync NVMe WAL + stage.bin after Step 3 commits and before
+        // finalize_staging unlinks commit_manifest.json, matching flush_to_backend.
+        overlay.clear_wal()?;
+        clear_overlay(overlay);
+        Ok(())
+    }) {
         Ok(false) => ResumeOutcome::NothingToResume,
         Ok(true) => {
-            clear_overlay(overlay);
             if let Err(e) = layer_m.write().rescan() {
                 error!("Resume committed, but LayerM::rescan() failed: {}", e);
                 return ResumeOutcome::ResumedRescanFailed;
@@ -133,6 +142,10 @@ pub fn flush_to_backend(
     global_lock: &Arc<RwLock<()>>,
 ) -> FlushOutcome {
     let _guard = global_lock.write();
+    if overlay.is_wal_degraded() {
+        error!("Overlay WAL is degraded; refusing flush_to_backend until restarted or repaired.");
+        return FlushOutcome::Failed;
+    }
     info!("Starting 4-step roll-forward flush to backend: {}", source_dir);
 
     let source_path = Path::new(source_dir);
@@ -571,14 +584,8 @@ pub fn flush_to_backend(
         return FlushOutcome::Failed;
     }
 
-    // =========================================================================
-    // Step 4: Finalize (remove manifest, remove backups, sync, clear overlay, rescan)
-    // =========================================================================
-    if let Err(e) = finalize_staging(&staging_dir, &manifest_path, source_path) {
-        error!("Step 4 final cleanup failed: {}", e);
-        return FlushOutcome::Failed;
-    }
-
+    // Clear the NVMe WAL + stage.bin AFTER Step 3 is durable on the HDD and BEFORE
+    // finalize_staging unlinks commit_manifest.json, preventing double-replay on crash.
     clear_overlay_guards(
         &mut layer_f,
         &mut layer_d,
@@ -587,6 +594,18 @@ pub fn flush_to_backend(
         &mut layer_s,
         &mut layer_c,
     );
+    if let Err(e) = overlay.clear_wal() {
+        error!("Failed to clear NVMe WAL after Step 3 commit: {}", e);
+        return FlushOutcome::Failed;
+    }
+
+    // =========================================================================
+    // Step 4: Finalize (remove manifest, remove backups, sync, rescan)
+    // =========================================================================
+    if let Err(e) = finalize_staging(&staging_dir, &manifest_path, source_path) {
+        error!("Step 4 final cleanup failed: {}", e);
+        return FlushOutcome::Failed;
+    }
 
     drop(layer_m_read);
     if let Err(e) = layer_m.write().rescan() {

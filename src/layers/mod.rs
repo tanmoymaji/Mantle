@@ -8,6 +8,7 @@ pub mod layer_m;
 pub mod layer_s;
 pub mod layer_t;
 pub mod overlay;
+pub mod wal;
 
 pub use extent::Extent;
 pub use layer_c::LayerC;

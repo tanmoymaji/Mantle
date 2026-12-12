@@ -20,6 +20,10 @@ struct Cli {
     /// API Server port for flush triggers
     #[arg(short, long, default_value_t = 3030)]
     port: u16,
+
+    /// Optional NVMe directory for persistent LayerC + overlay WAL state
+    #[arg(long)]
+    state_dir: Option<String>,
 }
 
 #[tokio::main]
@@ -41,15 +45,22 @@ async fn main() -> anyhow::Result<()> {
 
     let options = vec![MountOption::FSName("mantle".to_string())];
 
-    if let Err(e) = layers::flush::resume_interrupted_flush(&cli.source) {
-        anyhow::bail!("Failed to resume interrupted flush in {}: {}", cli.source, e);
-    }
+    let resumed = match layers::flush::resume_interrupted_flush(&cli.source) {
+        Ok(r) => r,
+        Err(e) => anyhow::bail!("Failed to resume interrupted flush in {}: {}", cli.source, e),
+    };
 
     let layer_m = std::sync::Arc::new(parking_lot::RwLock::new(layers::LayerM::new(&cli.source)?));
     layers::LayerM::start_background_fetch(layer_m.clone());
 
+    let state_dir = cli
+        .state_dir
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| layers::wal::default_state_dir(&cli.source));
     let overlay = std::sync::Arc::new(
-        layers::MantleOverlay::new().context("failed to initialize Mantle overlay")?,
+        layers::MantleOverlay::with_nvme_state(state_dir, &layer_m.read(), resumed)
+            .context("failed to initialize persistent Mantle overlay")?,
     );
 
     let global_lock = std::sync::Arc::new(parking_lot::RwLock::new(()));

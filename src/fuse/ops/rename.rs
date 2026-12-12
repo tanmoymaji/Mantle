@@ -24,6 +24,10 @@ pub fn rename(
         reply.error(EACCES);
         return;
     }
+    if fs.overlay.is_wal_degraded() {
+        reply.error(libc::EIO);
+        return;
+    }
 
     let mut source_ino = None;
     let mut is_layer_f = false;
@@ -131,12 +135,73 @@ pub fn rename(
                 layer_f.remove_child(newparent, d_ino, newname);
                 layer_f.inodes.remove(&d_ino);
             }
-            if let Some(old_dir_ino) = fs.cleanup_removed_layer_f_ino(d_ino) {
+            if fs.overlay.wal.read().is_some() {
+                if let Some(np_ref) = fs.wal_node_ref(newparent) {
+                    use crate::layers::wal::WalOp;
+                    if fs
+                        .overlay
+                        .log_wal(&[
+                            WalOp::RemoveLayerFChild {
+                                parent: np_ref,
+                                name: newname.to_os_string(),
+                                child: d_ino,
+                            },
+                            WalOp::PutLayerFInode {
+                                ino: d_ino,
+                                meta: None,
+                            },
+                        ])
+                        .is_err()
+                    {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                }
+            }
+            let old_dir = match fs.cleanup_removed_layer_f_ino(d_ino) {
+                Ok(v) => v,
+                Err(_) => {
+                    reply.error(libc::EIO);
+                    return;
+                }
+            };
+            if let Some(old_dir_ino) = old_dir {
                 fs.overlay.layer_a.write().mark_deleted(old_dir_ino);
+                if fs.overlay.wal.read().is_some() {
+                    if let Some(rel_path) =
+                        crate::layers::wal::backend_rel_path(old_dir_ino, &fs.layer_m.read())
+                    {
+                        if fs
+                            .overlay
+                            .log_wal(&[crate::layers::wal::WalOp::MarkDeleted { rel_path }])
+                            .is_err()
+                        {
+                            reply.error(libc::EIO);
+                            return;
+                        }
+                    }
+                }
             }
         } else {
             fs.overlay.layer_a.write().mark_deleted(d_ino);
-            fs.cleanup_deleted_backend_ino(d_ino);
+            if fs.overlay.wal.read().is_some() {
+                if let Some(rel_path) =
+                    crate::layers::wal::backend_rel_path(d_ino, &fs.layer_m.read())
+                {
+                    if fs
+                        .overlay
+                        .log_wal(&[crate::layers::wal::WalOp::MarkDeleted { rel_path }])
+                        .is_err()
+                    {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                }
+            }
+            if fs.cleanup_deleted_backend_ino(d_ino).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
         }
     }
 
@@ -152,6 +217,29 @@ pub fn rename(
         }
 
         layer_f.add_child(newparent, ino, newname.to_os_string());
+        drop(layer_f);
+        if fs.overlay.wal.read().is_some() {
+            if let (Some(p_ref), Some(np_ref)) =
+                (fs.wal_node_ref(parent), fs.wal_node_ref(newparent))
+            {
+                use crate::layers::wal::WalOp;
+                let mut ops = vec![WalOp::RemoveLayerFChild {
+                    parent: p_ref,
+                    name: name.to_os_string(),
+                    child: ino,
+                }];
+                fs.wal_push_layer_f_inode(ino, &mut ops);
+                ops.push(WalOp::AddLayerFChild {
+                    parent: np_ref,
+                    name: newname.to_os_string(),
+                    child: ino,
+                });
+                if fs.overlay.log_wal(&ops).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+            }
+        }
     } else {
         // Case 2: Layer M Move (Tombstone + New Layer F + Layer D Dependency)
         fs.overlay.layer_t.write().tombstone(ino);
@@ -256,11 +344,67 @@ pub fn rename(
                 layer_f.file_extents.insert(new_ino, modified);
             }
         }
+        if fs.overlay.wal.read().is_some() {
+            use crate::layers::wal::{backend_rel_path, extents_to_wal, WalOp};
+            let mut ops = Vec::new();
+            if let Some(rel_path) = backend_rel_path(ino, &fs.layer_m.read()) {
+                ops.push(WalOp::MarkTombstoned {
+                    rel_path: rel_path.clone(),
+                });
+                ops.push(WalOp::PutLayerSOverride {
+                    rel_path: rel_path.clone(),
+                    stat: None,
+                });
+                if kind == FileType::Directory {
+                    ops.push(WalOp::PutLayerDRedirect {
+                        layer_f_ino: new_ino,
+                        old_rel_path: Some(rel_path),
+                    });
+                } else if kind != FileType::Symlink {
+                    ops.push(WalOp::PutLayerDModified {
+                        rel_path,
+                        extents: None,
+                    });
+                }
+            }
+            fs.wal_push_layer_f_inode(new_ino, &mut ops);
+            if let Some(np_ref) = fs.wal_node_ref(newparent) {
+                ops.push(WalOp::AddLayerFChild {
+                    parent: np_ref,
+                    name: newname.to_os_string(),
+                    child: new_ino,
+                });
+            }
+            if kind != FileType::Directory && kind != FileType::Symlink {
+                let layer_m = fs.layer_m.read();
+                let deps = fs
+                    .overlay
+                    .layer_d
+                    .read()
+                    .dependencies
+                    .get(&new_ino)
+                    .and_then(|list| extents_to_wal(&list.extents, &layer_m));
+                ops.push(WalOp::PutLayerDDep {
+                    layer_f_ino: new_ino,
+                    extents: deps,
+                });
+                drop(layer_m);
+                fs.wal_push_layer_f_extents(new_ino, &mut ops);
+            }
+            if fs.overlay.log_wal(&ops).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
+        }
     }
 
-    fs.update_parent_times(parent);
-    if parent != newparent {
-        fs.update_parent_times(newparent);
+    if fs.update_parent_times(parent).is_err() {
+        reply.error(libc::EIO);
+        return;
+    }
+    if parent != newparent && fs.update_parent_times(newparent).is_err() {
+        reply.error(libc::EIO);
+        return;
     }
 
     reply.ok();

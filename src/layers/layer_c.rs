@@ -19,6 +19,7 @@ pub struct LayerC {
     stage_file: Option<File>,
     stage_dir: PathBuf,
     write_cursor: u64,
+    persistent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,14 @@ impl LayerC {
     }
 
     pub fn with_staging_dir(stage_dir: PathBuf) -> io::Result<Self> {
+        Self::open_staging_dir(stage_dir, false)
+    }
+
+    pub fn with_persistent_dir(stage_dir: PathBuf) -> io::Result<Self> {
+        Self::open_staging_dir(stage_dir, true)
+    }
+
+    fn open_staging_dir(stage_dir: PathBuf, persistent: bool) -> io::Result<Self> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -60,7 +69,7 @@ impl LayerC {
             .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(!persistent)
             .mode(0o600)
             .open(&stage_path)?;
         std::fs::set_permissions(&stage_path, Permissions::from_mode(0o600))?;
@@ -73,7 +82,24 @@ impl LayerC {
             stage_file: Some(stage_file),
             stage_dir,
             write_cursor: 0,
+            persistent,
         })
+    }
+
+    pub fn restore_block(&mut self, id: u64, meta: CacheBlockMeta) {
+        self.blocks.insert(id, meta);
+    }
+
+    pub fn restore_cursors(&mut self, next_id: u64, write_cursor: u64) {
+        self.next_id.store(next_id.max(1), Ordering::SeqCst);
+        self.write_cursor = write_cursor;
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        if let Some(ref stage_file) = self.stage_file {
+            stage_file.sync_all()?;
+        }
+        Ok(())
     }
 
     pub fn write_block(&mut self, data: &[u8]) -> io::Result<u64> {
@@ -164,8 +190,11 @@ impl LayerC {
 
 impl Drop for LayerC {
     fn drop(&mut self) {
-        // Close the file descriptor before removing the staging directory.
+        // Close the file descriptor before removing ephemeral staging directories.
         self.stage_file.take();
+        if self.persistent {
+            return;
+        }
         if let Err(e) = std::fs::remove_dir_all(&self.stage_dir) {
             if e.kind() != io::ErrorKind::NotFound {
                 log::warn!(

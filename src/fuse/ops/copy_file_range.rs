@@ -107,6 +107,10 @@ pub fn copy_file_range(
     };
 
     // 2. Validate destination inode and resolve its current size
+    if fs.overlay.is_wal_degraded() {
+        reply.error(libc::EIO);
+        return;
+    }
     let (dest_is_layer_f, dest_prev_size) = {
         let layer_f = fs.overlay.layer_f.read();
         if let Some(meta) = layer_f.inodes.get(&ino_out) {
@@ -250,6 +254,12 @@ pub fn copy_file_range(
     // 4. Apply cloned extents to destination inode
     let now = SystemTime::now();
     let mut ref_actions: Vec<RefAction> = Vec::new();
+    let mut new_cids: Vec<u64> = Vec::new();
+    for ext in &cloned.extents {
+        if let Extent::LayerC { cache_id, .. } = ext {
+            new_cids.push(*cache_id);
+        }
+    }
     if dest_is_layer_f {
         let mut layer_f = fs.overlay.layer_f.write();
         if let Some(meta) = layer_f.inodes.get_mut(&ino_out) {
@@ -280,7 +290,27 @@ pub fn copy_file_range(
         ov.ctime = Some(now);
     }
 
-    fs.apply_ref_actions(ref_actions);
+    if fs.apply_ref_actions(ref_actions).is_err() {
+        reply.error(libc::EIO);
+        return;
+    }
+    if fs.overlay.wal.read().is_some() {
+        let mut ops = Vec::new();
+        for cid in new_cids {
+            fs.wal_push_layer_c_block(cid, &mut ops);
+        }
+        if dest_is_layer_f {
+            fs.wal_push_layer_f_inode(ino_out, &mut ops);
+            fs.wal_push_layer_f_extents(ino_out, &mut ops);
+        } else {
+            fs.wal_push_layer_d_modified(ino_out, &mut ops);
+            fs.wal_push_layer_s(ino_out, &mut ops);
+        }
+        if fs.overlay.log_wal(&ops).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+    }
     reply.written(actual_len as u32);
 }
 

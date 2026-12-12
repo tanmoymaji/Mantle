@@ -134,10 +134,11 @@ impl LayerM {
         let mut path_to_ino: FxHashMap<PathBuf, Inode> = FxHashMap::default();
         path_to_ino.insert(self.backend_root.clone(), ROOT_INODE);
 
-        // We use jwalk which parallelizes the walk and prevents explicit stats!
+        // We use jwalk which parallelizes the walk and sorts deterministically
+        // so LayerM inode IDs remain stable across restarts on an unchanged backend.
         for entry in WalkDir::new(&self.backend_root)
             .skip_hidden(false)
-            .sort(false)
+            .sort(true)
         {
             let entry = match entry {
                 Ok(e) => e,
